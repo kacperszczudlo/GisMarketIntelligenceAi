@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import random
@@ -213,9 +213,10 @@ class EZamowieniaClient:
         notice_type: str = "ContractNotice",
     ) -> List[TenderNotice]:
         """Fetches notices filtered by geodetic/GIS CPV codes from official BZP API."""
+        default_from = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%dT00:00:00")
         params: Dict[str, Any] = {
             "NoticeType": notice_type,
-            "PublicationDateFrom": date_from or "2025-01-01T00:00:00",
+            "PublicationDateFrom": date_from or default_from,
             "PublicationDateTo": date_to or datetime.now(timezone.utc).strftime("%Y-%m-%dT23:59:59"),
             "PageSize": limit,
         }
@@ -231,6 +232,35 @@ class EZamowieniaClient:
             items = []
 
         return [self.normalize_notice(item) for item in items[:limit]]
+
+    async def fetch_notices_multi_cpv(
+        self,
+        cpv_codes: List[str],
+        limit_per_cpv: int = 20,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        notice_type: str = "ContractNotice",
+    ) -> List[TenderNotice]:
+        """Fetches and deduplicates notices across multiple CPV codes."""
+        seen_ids: set[str] = set()
+        results: List[TenderNotice] = []
+        for cpv in cpv_codes:
+            try:
+                batch = await self.fetch_notices(
+                    cpv_codes=[cpv],
+                    limit=limit_per_cpv,
+                    date_from=date_from,
+                    date_to=date_to,
+                    notice_type=notice_type,
+                )
+            except Exception as exc:
+                logger.warning("e-Zamowienia fetch failed for CPV %s: %s", cpv, exc)
+                continue
+            for notice in batch:
+                if notice.ocds_id not in seen_ids:
+                    seen_ids.add(notice.ocds_id)
+                    results.append(notice)
+        return results
 
     def save_notice_to_db(self, notice: TenderNotice) -> UUID:
         """Upserts a tender notice and its inline BZP attachments into PostgreSQL."""

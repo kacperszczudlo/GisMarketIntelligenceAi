@@ -113,18 +113,42 @@ def create_cli_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True, help="Subcommand to execute")
 
     # Command: ingest
-    ingest_parser = subparsers.add_parser("ingest", help="Ingest tender notices from e-Zamowienia API")
+    ingest_parser = subparsers.add_parser("ingest", help="Ingest tender notices from Polish and EU procurement portals")
     ingest_parser.add_argument(
         "--cpv",
         type=str,
         default="72220000-3",
-        help="CPV code to search for (default: 72220000-3)",
+        help="CPV code to search for (or 'all' for full INSPE-PROJEKT profile; default: 72220000-3)",
     )
     ingest_parser.add_argument(
         "--limit",
         type=int,
         default=5,
-        help="Maximum number of notices to ingest (default: 5)",
+        help="Maximum number of notices per query/CPV (default: 5)",
+    )
+    ingest_parser.add_argument(
+        "--source",
+        type=str,
+        choices=["ezamowienia", "bk", "ted", "platformazakupowa", "all"],
+        default="ezamowienia",
+        help="Procurement source: ezamowienia, bk, ted, platformazakupowa, or all (default: ezamowienia)",
+    )
+    ingest_parser.add_argument(
+        "--targeted",
+        action="store_true",
+        help="Use full INSPE-PROJEKT multi-CPV + keyword targeting and relevance filtering across all sources",
+    )
+    ingest_parser.add_argument(
+        "--days",
+        type=int,
+        default=30,
+        help="Lookback window in days for recent notices (default: 30)",
+    )
+    ingest_parser.add_argument(
+        "--min-score",
+        type=float,
+        default=2.0,
+        help="Minimum relevance score when --targeted or --source all is enabled (default: 2.0)",
     )
     ingest_parser.add_argument(
         "--download-attachments",
@@ -196,25 +220,60 @@ def create_cli_parser() -> argparse.ArgumentParser:
 build_parser = create_cli_parser
 
 
-async def _run_ingest(cpv: str, limit: int, download_attachments: bool) -> int:
+async def _run_ingest(
+    cpv: str,
+    limit: int,
+    download_attachments: bool,
+    source: str = "ezamowienia",
+    targeted: bool = False,
+    days: int = 30,
+    min_score: float = 2.0,
+) -> int:
     from src.ingestion.client import EZamowieniaClient
     from src.ingestion.downloader import AttachmentDownloader
     from src.ingestion.models import TenderNotice
 
-    client = EZamowieniaClient()
-    logger.info("Fetching notices for CPV: %s, limit: %d", cpv, limit)
-    notices = await client.fetch_notices(cpv_codes=[cpv], limit=limit)
-
     processed_dir = Path("data_processed")
     processed_dir.mkdir(parents=True, exist_ok=True)
 
-    saved_count = 0
-    for notice in notices:
-        client.save_notice_to_db(notice)
-        saved_count += 1
-        for att in notice.attachments:
-            if att.raw_markdown:
-                (processed_dir / att.file_name).write_text(att.raw_markdown, encoding="utf-8")
+    if targeted or source != "ezamowienia" or cpv.lower() == "all":
+        from src.ingestion.aggregator import MultiSourceIngestor, VALID_SOURCES
+
+        ingestor = MultiSourceIngestor()
+        selected_sources = VALID_SOURCES if (targeted or source == "all") else (source,)
+        cpv_filter = None if (targeted or cpv.lower() == "all") else [cpv]
+        scored_list, stats = await ingestor.fetch_all(
+            sources=selected_sources,
+            days_back=days,
+            limit_per_query=limit,
+            min_score=min_score,
+            cpv_codes=cpv_filter,
+        )
+        notices = [item.notice for item in scored_list]
+        client = ingestor.ezam_client
+        saved_count = 0
+        for notice in notices:
+            client.save_notice_to_db(notice)
+            saved_count += 1
+            for att in notice.attachments:
+                if att.raw_markdown:
+                    (processed_dir / att.file_name).write_text(att.raw_markdown, encoding="utf-8")
+        print(
+            f"[OK] Multi-source targeted ingest: pobrano surowych={stats}, "
+            f"odfiltrowano trafnych dla INSPE-PROJEKT={saved_count} (zapisano w PostgreSQL)."
+        )
+    else:
+        client = EZamowieniaClient()
+        logger.info("Fetching notices for CPV: %s, limit: %d", cpv, limit)
+        notices = await client.fetch_notices(cpv_codes=[cpv], limit=limit)
+
+        saved_count = 0
+        for notice in notices:
+            client.save_notice_to_db(notice)
+            saved_count += 1
+            for att in notice.attachments:
+                if att.raw_markdown:
+                    (processed_dir / att.file_name).write_text(att.raw_markdown, encoding="utf-8")
 
     # Ensure sample reference GIS procurement and SWZ PDF exist for local testing
     sample_notice = TenderNotice(
@@ -505,6 +564,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     cpv=args.cpv,
                     limit=args.limit,
                     download_attachments=args.download_attachments,
+                    source=args.source,
+                    targeted=args.targeted,
+                    days=args.days,
+                    min_score=args.min_score,
                 )
             )
         elif args.command == "parse":
