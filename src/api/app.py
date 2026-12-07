@@ -125,7 +125,9 @@ def _extract_tender_metrics(full_text: str) -> Dict[str, Any]:
 
 
 def _fetch_procurements_rows() -> List[Dict[str, Any]]:
-    """Loads procurement list from PostgreSQL with NUTS normalization."""
+    """Loads procurement list from PostgreSQL, scored and sorted for INSPE-PROJEKT."""
+    from src.ingestion.targeting import score_tender_relevance
+
     try:
         with db_manager.get_cursor() as cur:
             cur.execute(
@@ -133,35 +135,40 @@ def _fetch_procurements_rows() -> List[Dict[str, Any]]:
                 SELECT
                     ocds_id, title, municipality_name, voivodeship,
                     COALESCE(estimated_budget_pln, 0.0) AS estimated_budget_pln,
-                    date_published, date_deadline, status
+                    date_published, date_deadline, status, cpv_codes
                 FROM procurements
-                ORDER BY
-                    CASE ocds_id
-                        WHEN 'ocds-148610-niepolomice' THEN 0
-                        WHEN 'ocds-148610-kornik' THEN 1
-                        WHEN 'ocds-148610-piaseczno' THEN 2
-                        ELSE 3
-                    END,
-                    estimated_budget_pln DESC,
-                    date_published DESC
-                LIMIT 100;
+                ORDER BY date_published DESC
+                LIMIT 250;
                 """
             )
             rows = cur.fetchall()
         if rows:
-            return [
-                {
-                    "id": str(r[0]),
-                    "title": str(r[1]),
-                    "municipality": str(r[2]),
-                    "voivodeship": NUTS_PROVINCE_MAP.get(str(r[3]).strip().upper(), str(r[3])),
-                    "budget_pln": float(r[4] or 0.0),
-                    "published": str(r[5])[:10],
-                    "deadline": str(r[6])[:10],
-                    "status": str(r[7]),
-                }
-                for r in rows
-            ]
+            scored_items = []
+            for r in rows:
+                cpvs = list(r[8]) if len(r) > 8 and r[8] else []
+                rel = score_tender_relevance(title=str(r[1]), cpv_codes=cpvs, min_score=1.0)
+                if rel.score < 0:
+                    continue
+                scored_items.append(
+                    (
+                        rel.score,
+                        str(r[5])[:10],
+                        {
+                            "id": str(r[0]),
+                            "title": str(r[1]),
+                            "municipality": str(r[2]),
+                            "voivodeship": NUTS_PROVINCE_MAP.get(str(r[3]).strip().upper(), str(r[3])),
+                            "budget_pln": float(r[4] or 0.0),
+                            "published": str(r[5])[:10],
+                            "deadline": str(r[6])[:10],
+                            "status": str(r[7]),
+                            "relevance_score": rel.score,
+                            "categories": rel.matched_categories,
+                        },
+                    )
+                )
+            scored_items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            return [item[2] for item in scored_items[:100]]
     except Exception as exc:
         logger.warning("Could not fetch procurements from PostgreSQL: %s", exc)
 
