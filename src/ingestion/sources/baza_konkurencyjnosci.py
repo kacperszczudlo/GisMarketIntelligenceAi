@@ -74,8 +74,12 @@ class BazaKonkurencyjnosciClient:
             "Accept": "application/json",
         }
 
-    def normalize_advertisement(self, raw: Dict[str, Any]) -> TenderNotice:
-        """Converts a Baza Konkurencyjności JSON item into a TenderNotice."""
+    def normalize_advertisement(
+        self,
+        raw: Dict[str, Any],
+        compact: Optional[Dict[str, Any]] = None,
+    ) -> TenderNotice:
+        """Converts a Baza Konkurencyjności JSON item (and optional /compact detail) into a TenderNotice."""
         ad_id = str(raw.get("id") or "UNKNOWN")
         ocds_id = f"bk-{ad_id}"
         title = str(raw.get("title") or "Ogłoszenie Baza Konkurencyjności").strip()
@@ -88,16 +92,64 @@ class BazaKonkurencyjnosciClient:
             dead_dt = pub_dt
 
         content = str(raw.get("content") or "").strip()
+        estimated_budget: Optional[float] = None
+        extra_sections: List[str] = []
+
+        if compact:
+            orders = compact.get("orders") or []
+            item_descriptions: List[str] = []
+            for order in orders:
+                if not isinstance(order, dict):
+                    continue
+                val = order.get("estimated_value")
+                if val is not None and estimated_budget is None:
+                    try:
+                        estimated_budget = float(val)
+                    except (TypeError, ValueError):
+                        pass
+                for item in order.get("order_items") or []:
+                    if isinstance(item, dict) and item.get("description"):
+                        item_descriptions.append(str(item["description"]).strip())
+            if item_descriptions:
+                content = "\n\n".join(item_descriptions)
+
+            contacts = compact.get("contact_persons") or []
+            if contacts:
+                contact_lines = []
+                for c in contacts:
+                    if isinstance(c, dict):
+                        full_name = f"{c.get('forename', '')} {c.get('surname', '')}".strip()
+                        phone = c.get("phone_number") or ""
+                        email = c.get("email") or ""
+                        contact_lines.append(f"- {full_name} (tel. {phone}, email: {email})".strip())
+                if contact_lines:
+                    extra_sections.append("## Osoby do kontaktu\n" + "\n".join(contact_lines))
+
+            terms = compact.get("terms_of_contract_change")
+            if terms:
+                extra_sections.append(f"## Warunki zmiany umowy\n{str(terms).strip()}")
+
+            bk_atts = compact.get("attachments") or []
+            if bk_atts:
+                att_lines = [
+                    f"- {a.get('name', 'Załącznik')} (ID: {a.get('id')})"
+                    for a in bk_atts
+                    if isinstance(a, dict)
+                ]
+                if att_lines:
+                    extra_sections.append("## Załączniki w Bazie Konkurencyjności\n" + "\n".join(att_lines))
+
         cpv_codes = list(dict.fromkeys(re.findall(r"\b\d{8}-\d\b", f"{title}\n{content}")))
 
         url = f"https://bazakonkurencyjnosci.funduszeeuropejskie.gov.pl/ogloszenia/{ad_id}"
+        extra_md = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
         md_text = (
             f"# Ogłoszenie Baza Konkurencyjności: {title}\n"
             f"**ID:** {ocds_id}\n"
             f"**Zamawiający:** {municipality}\n"
             f"**Lokalizacja:** {raw.get('fulfillment_place') or voivodeship}\n"
             f"**Link:** {url}\n\n"
-            f"## Opis zamówienia\n\n{content}\n"
+            f"## Opis zamówienia\n\n{content}{extra_md}\n"
         )
         digest = hashlib.sha256(md_text.encode("utf-8")).hexdigest()
 
@@ -106,7 +158,7 @@ class BazaKonkurencyjnosciClient:
             title=title,
             municipality_name=municipality,
             voivodeship=voivodeship,
-            estimated_budget_pln=None,
+            estimated_budget_pln=estimated_budget,
             cpv_codes=cpv_codes,
             date_published=pub_dt,
             date_deadline=dead_dt,
@@ -122,11 +174,27 @@ class BazaKonkurencyjnosciClient:
             ],
         )
 
+    async def fetch_compact(self, ad_id: str) -> Optional[Dict[str, Any]]:
+        """Fetches detailed /compact payload (full description, contacts, attachments) for an ad."""
+        await self.limiter.acquire()
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.get(
+                    f"{self.base_url}/announcements/{ad_id}/compact",
+                    headers=self.headers,
+                )
+                response.raise_for_status()
+                return response.json().get("data", {}).get("advertisement")
+        except Exception as exc:
+            logger.debug("BK /compact fetch failed for %s: %s", ad_id, exc)
+            return None
+
     async def search(
         self,
         query: str,
         limit: int = 20,
         status: str = "PUBLISHED",
+        enrich_compact: bool = False,
     ) -> List[TenderNotice]:
         """Searches published announcements in Baza Konkurencyjności by keyword."""
         await self.limiter.acquire()
@@ -146,25 +214,44 @@ class BazaKonkurencyjnosciClient:
             response.raise_for_status()
             payload = response.json()
 
-        ads = payload.get("data", {}).get("advertisements", [])
-        return [self.normalize_advertisement(ad) for ad in ads[:limit]]
+        ads = payload.get("data", {}).get("advertisements", [])[:limit]
+        notices: List[TenderNotice] = []
+        for ad in ads:
+            compact = await self.fetch_compact(str(ad.get("id"))) if enrich_compact and ad.get("id") else None
+            notices.append(self.normalize_advertisement(ad, compact=compact))
+        return notices
 
     async def fetch_targeted(
         self,
         queries: Sequence[str],
         limit_per_query: int = 10,
+        enrich_compact: bool = True,
     ) -> List[TenderNotice]:
-        """Runs multiple keyword searches and deduplicates by announcement ID."""
+        """Runs multiple keyword searches, deduplicates by ID, and enriches with /compact details."""
         seen: set[str] = set()
-        results: List[TenderNotice] = []
+        raw_ads: List[Dict[str, Any]] = []
         for q in queries:
             try:
-                batch = await self.search(query=q, limit=limit_per_query)
+                await self.limiter.acquire()
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    response = await client.get(
+                        f"{self.base_url}/announcements/search",
+                        params={"page": 1, "limit": limit_per_query, "sort": "default", "status[0]": "PUBLISHED", "query": q},
+                        headers=self.headers,
+                    )
+                    response.raise_for_status()
+                    ads = response.json().get("data", {}).get("advertisements", [])[:limit_per_query]
             except Exception as exc:
                 logger.warning("Baza Konkurencyjności search failed for %r: %s", q, exc)
                 continue
-            for notice in batch:
-                if notice.ocds_id not in seen:
-                    seen.add(notice.ocds_id)
-                    results.append(notice)
+            for ad in ads:
+                ad_id = str(ad.get("id") or "")
+                if ad_id and ad_id not in seen:
+                    seen.add(ad_id)
+                    raw_ads.append(ad)
+
+        results: List[TenderNotice] = []
+        for ad in raw_ads:
+            compact = await self.fetch_compact(str(ad["id"])) if enrich_compact else None
+            results.append(self.normalize_advertisement(ad, compact=compact))
         return results

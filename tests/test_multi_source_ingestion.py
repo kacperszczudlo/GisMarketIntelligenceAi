@@ -80,6 +80,31 @@ class TestBazaKonkurencyjnosciClient:
         assert "72212224-5" in notice.cpv_codes
         assert notice.attachments[0].url == "https://bazakonkurencyjnosci.funduszeeuropejskie.gov.pl/ogloszenia/299247"
 
+    def test_normalize_advertisement_with_compact_enrichment(self):
+        client = BazaKonkurencyjnosciClient()
+        notice = client.normalize_advertisement(
+            {
+                "id": "299247",
+                "title": "Budowa systemu GIS wod-kan",
+                "content": "Skrót",
+                "advertiser_name": "MSK sp. z o.o.",
+                "publication_date": "2026-11-27",
+                "submission_deadline": "2026-12-18 10:00:00",
+                "fulfillment_place": "Imielin, śląskie",
+            },
+            compact={
+                "orders": [{"estimated_value": 150000.0, "order_items": [{"description": "Pełny opis OPZ z /compact"}]}],
+                "contact_persons": [{"forename": "Jan", "surname": "Kowalski", "phone_number": "123", "email": "jan@example.pl"}],
+                "terms_of_contract_change": "Zgodnie z umową",
+                "attachments": [{"id": 99, "name": "Zapytanie_ofertowe.pdf"}],
+            },
+        )
+        assert notice.estimated_budget_pln == 150000.0
+        md = notice.attachments[0].raw_markdown or ""
+        assert "Pełny opis OPZ z /compact" in md
+        assert "Jan Kowalski" in md
+        assert "Zapytanie_ofertowe.pdf" in md
+
 
 class TestTedEuropaClient:
     def test_normalize_notice_pol_dict(self):

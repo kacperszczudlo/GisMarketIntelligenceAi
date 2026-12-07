@@ -213,8 +213,23 @@ def _fetch_full_tender_context(ocds_id: str) -> str:
             rows = cur.fetchall()
             if rows:
                 return "\n\n".join(f"# {r[0] or 'Sekcja'}\n{r[1]}" for r in rows)
+
+            # Fallback to raw_markdown stored on attachments (e.g. freshly ingested BZP/BK/TED/PZ notices)
+            cur.execute(
+                """
+                SELECT a.file_name, a.raw_markdown
+                FROM attachments a
+                JOIN procurements p ON a.procurement_id = p.id
+                WHERE p.ocds_id = %s AND length(a.raw_markdown) > 0
+                ORDER BY a.created_at ASC;
+                """,
+                (ocds_id,),
+            )
+            att_rows = cur.fetchall()
+            if att_rows:
+                return "\n\n".join(f"# {r[0]}\n{r[1]}" for r in att_rows)
     except Exception as exc:
-        logger.debug("Could not fetch parent_nodes for %s: %s", ocds_id, exc)
+        logger.debug("Could not fetch parent_nodes/attachments for %s: %s", ocds_id, exc)
     return ""
 
 
