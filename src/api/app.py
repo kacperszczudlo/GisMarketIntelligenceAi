@@ -23,7 +23,6 @@ from src.inference.ollama_client import OllamaClient
 from src.inference.pdf_exporter import export_report_to_pdf_bytes
 from src.inference.prompts import (
     CONVERSATIONAL_SWZ_SYSTEM_PROMPT,
-    STRICT_GROUNDING_SYSTEM_PROMPT,
     build_chat_prompt,
     build_universal_report_prompt,
 )

@@ -28,17 +28,13 @@ from src.ui.components import (
     get_glassmorphism_stylesheet,
     get_svg_icon,
     render_brand_sidebar_header,
-    render_citation_box,
     render_clickable_procurements_table,
     render_competitor_matrix,
     render_direct_answer_card,
     render_insight_section_card,
     render_kio_warning,
     render_kpi_stat_card,
-    render_procurements_table,
-    render_red_flag_badge,
     render_risk_profile_panel,
-    render_top_utility_bar,
 )
 
 logger = logging.getLogger("src.ui.app")

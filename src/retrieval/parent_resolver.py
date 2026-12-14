@@ -1,6 +1,5 @@
 import logging
 from typing import Any, Dict, List
-from uuid import UUID
 from src.database.connection import db_manager
 
 logger = logging.getLogger(__name__)

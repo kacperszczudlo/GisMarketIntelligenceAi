@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import Dict, List, Optional
+from typing import List, Optional
 from src.inference.models import TenderReport
 from src.inference.ollama_client import OllamaClient
 from src.inference.prompts import (
